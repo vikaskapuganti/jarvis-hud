@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>JARVIS HUD - hand-tracking interface</title>
+  <meta name="description" content="A free hand-tracking HUD that runs in your browser. Pinch, grab, throw and fire with your hand. Nothing is uploaded.">
+  <meta name="theme-color" content="#02070c">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="stage">
+    <video id="cam" playsinline muted></video>
+    <div id="tint"></div>
+    <canvas id="hud"></canvas>
+    <div id="panels"></div>
+    <div id="scanlines"></div>
+    <div id="flash"></div>
+
+    <header id="topbar" class="hidden">
+      <div class="tb-left"><span class="dot"></span><span id="tb-title">J.A.R.V.I.S.</span><span class="tb-sub">// ONLINE</span></div>
+      <div class="tb-mid" id="tb-clock">00:00:00</div>
+      <div class="tb-right"><span id="tb-hands">HANDS 0</span><span id="tb-fps">0 FPS</span><span id="tb-mode">CAMERA</span></div>
+    </header>
+
+    <div id="bootlog" class="hidden"></div>
+    <div id="toast"></div>
+
+    <footer id="hints" class="hidden">
+      <div class="hint-row">
+        <span><b>PINCH</b> grab and throw panels</span>
+        <span><b>QUICK PINCH</b> open or close a panel</span>
+        <span><b>OPEN PALM</b> over the core to spin it</span>
+        <span><b>PINCH WITH BOTH HANDS</b> resize the core</span>
+        <span><b>FIST, THEN OPEN</b> fire</span>
+        <span><b>SWIPE</b> change colour</span>
+      </div>
+      <div class="hint-keys">H hints &nbsp; M sound &nbsp; F full screen &nbsp; T colour &nbsp; R reset panels</div>
+    </footer>
+
+    <div id="watermark" class="hidden">Built by Vikas Kapuganti</div>
+
+    <section id="start">
+      <div class="start-box">
+        <div class="ring r1"></div><div class="ring r2"></div><div class="ring r3"></div>
+        <h1>J.A.R.V.I.S.</h1>
+        <p class="tag">Hand-tracking HUD in your browser</p>
+        <label for="name">What should Jarvis call you?</label>
+        <input id="name" type="text" maxlength="20" placeholder="Sir" autocomplete="off">
+        <button id="btn-start" class="primary">INITIALIZE</button>
+        <button id="btn-demo" class="ghost">Try without a camera</button>
+        <ul id="startlog"></ul>
+        <p class="small">Your camera stays on your device. Nothing is recorded or uploaded.<br>Best on a laptop in Chrome. Fan project, not affiliated with Marvel.</p>
+      </div>
+    </section>
+  </div>
+
+  <script src="gestures.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

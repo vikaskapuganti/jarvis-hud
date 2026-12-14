@@ -1,0 +1,6 @@
+.DS_Store
+node_modules/
+.env
+*.zip
+# personal reel notes, not part of the site
+reel-script-jarvis.md
