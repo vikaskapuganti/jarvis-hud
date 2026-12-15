@@ -43,6 +43,13 @@
     // Open hand: tips about 1.8-2.0 hand sizes from the wrist. Fist: under 1.1.
     var openness = clamp((reach - 1.0) / 0.85, 0, 1);
     var fist = tipsNearWrist === 4 && extendedCount === 0;
+    // Pointing: index straight out, the other three curled, thumb away from the index tip.
+    var point = extended[0] && !extended[1] && !extended[2] && !extended[3] && pinchDist > 0.5 &&
+      dist(pts[8], pts[0]) / size > 1.45;
+    // Ready to snap: thumb tip pressed on the middle fingertip, index away from the thumb.
+    var snapDist = dist(pts[4], pts[12]) / size;
+    // The middle finger stays mostly straight, so a tucked thumb while pointing does not count.
+    var snapReady = snapDist < 0.3 && pinchDist > 0.45 && !fist && !point && dist(pts[12], pts[0]) / size > 1.25;
 
     return {
       points: pts,
@@ -56,6 +63,9 @@
       extendedCount: extendedCount,
       openness: openness,
       fist: fist,
+      point: point,
+      snapDist: snapDist,
+      snapReady: snapReady,
       open: extendedCount === 4 && openness > 0.7
     };
   }
@@ -66,12 +76,50 @@
     tapMs: 380,         // a pinch shorter than this...
     tapMove: 45,        // ...that moved less than this many px is a tap
     fistFrames: 3,      // frames needed to count as a fist
-    chargeMs: 650,      // fist held this long arms the repulsor
+    chargeMs: 650,      // fist held this long arms the pulse
     blastWindowMs: 450, // open the hand within this after the fist to fire
     swipeSpeed: 2000,   // px per second, open palm, sideways
     swipeCooldownMs: 900,
-    smooth: 0.55        // 0 = no smoothing, 1 = frozen
+    smooth: 0.55,       // 0 = no smoothing, 1 = frozen
+    // powers
+    smashSpeed: 1300,   // px per second downward, with a fist, sets off a ground smash
+    smashCooldownMs: 800,
+    pushGrow: 1.25,     // open palm grows this much (moves toward the camera)...
+    pushWindowMs: 260,  // ...within this time: energy blast
+    pushCooldownMs: 900,
+    snapReleaseMs: 150, // thumb and middle finger must spring apart this fast
+    snapApart: 0.55,
+    pointFrames: 3,     // frames of pointing before the laser turns on
+    trailMs: 1600,      // fingertip path kept for spotting a drawn circle
+    circleMinR: 35,
+    circleTurn: 1.8,    // how many half turns make a circle (1.8 = 0.9 of a full turn)
+    circleCooldownMs: 1000
   };
+
+  // Did the fingertip just go round in a circle? Looks at the newest stretch of
+  // the path that turns at least CFG.circleTurn half turns around its centre.
+  function findCircle(path) {
+    if (path.length < 12) return null;
+    for (var start = path.length - 12; start >= 0; start -= 3) {
+      var seg = path.slice(start);
+      var cx = 0, cy = 0;
+      seg.forEach(function (p) { cx += p.x; cy += p.y; });
+      cx /= seg.length; cy /= seg.length;
+      var rs = seg.map(function (p) { return Math.hypot(p.x - cx, p.y - cy); });
+      var r = rs.reduce(function (a, b) { return a + b; }, 0) / rs.length;
+      if (r < CFG.circleMinR) continue;
+      var dev = Math.sqrt(rs.reduce(function (a, b) { return a + (b - r) * (b - r); }, 0) / rs.length) / r;
+      var turn = 0;
+      for (var i = 1; i < seg.length; i++) {
+        var a1 = Math.atan2(seg[i - 1].y - cy, seg[i - 1].x - cx), a2 = Math.atan2(seg[i].y - cy, seg[i].x - cx);
+        var d = a2 - a1;
+        if (d > Math.PI) d -= 2 * Math.PI; if (d < -Math.PI) d += 2 * Math.PI;
+        turn += d;
+      }
+      if (Math.abs(turn) >= CFG.circleTurn * Math.PI && dev < 0.32) return { x: cx, y: cy, r: r };
+    }
+    return null;
+  }
 
   // One tracker per visible hand. update() returns the events of this frame.
   function createTracker(id) {
@@ -94,7 +142,19 @@
       armed: false,
       lastSwipeAt: -1e9,
       lastSeen: 0,
-      grip: 0
+      grip: 0,
+      // powers
+      lastSmashAt: -1e9,
+      sizeHist: [],
+      openFrames: 0,
+      lastPushAt: -1e9,
+      lastBlastAt: -1e9,
+      snapReadyAt: -1e9,
+      snapFrom: null,
+      pointCount: 0,
+      pointing: false,
+      trail: [],
+      lastCircleAt: -1e9
     };
 
     t.update = function (a, now, dtMs) {
@@ -120,10 +180,15 @@
       t.a = a;
       t.lastSeen = now;
 
-      // Fist and repulsor
+      // Fist and pulse
       if (a.fist) t.fistCount++; else t.fistCount = 0;
       var nowFist = t.fistCount >= CFG.fistFrames;
       if (nowFist && !t.fist) { t.fist = true; t.fistStartAt = now; ev.push({ type: 'fistStart' }); }
+      // Ground smash: a fist slammed downward. It uses up the charge, so no pulse follows.
+      if (t.fist && a.fist && t.vel.y > CFG.smashSpeed && Math.abs(t.vel.y) > Math.abs(t.vel.x) && now - t.lastSmashAt > CFG.smashCooldownMs) {
+        t.lastSmashAt = now; t.armed = false; t.charge = 0; t.fistStartAt = now;
+        ev.push({ type: 'smash', x: t.palm.x, y: t.palm.y });
+      }
       if (t.fist) {
         t.charge = clamp((now - t.fistStartAt) / CFG.chargeMs, 0, 1);
         if (t.charge >= 1 && !t.armed) { t.armed = true; ev.push({ type: 'armed' }); }
@@ -135,7 +200,7 @@
       if (!t.fist) {
         if (t.armed && a.open && now - t.fistEndAt <= CFG.blastWindowMs) {
           ev.push({ type: 'blast', x: t.palm.x, y: t.palm.y, power: 1 });
-          t.armed = false;
+          t.armed = false; t.lastBlastAt = now;
         }
         if (t.armed && now - t.fistEndAt > CFG.blastWindowMs) t.armed = false;
         t.charge = Math.max(0, t.charge - dt * 3);
@@ -156,6 +221,37 @@
         t.pinchTravel = Math.max(t.pinchTravel, Math.hypot(t.pos.x - t.pinchStartPos.x, t.pos.y - t.pinchStartPos.y));
       }
 
+      // Energy blast: an open palm pushed toward the camera (the hand gets bigger fast).
+      t.openFrames = a.open ? t.openFrames + 1 : 0;
+      t.sizeHist.push({ t: now, s: a.size });
+      while (t.sizeHist.length && now - t.sizeHist[0].t > CFG.pushWindowMs) t.sizeHist.shift();
+      if (a.open && t.openFrames > 4 && !t.pinching && t.sizeHist.length > 2 &&
+          a.size / t.sizeHist[0].s >= CFG.pushGrow && now - t.lastPushAt > CFG.pushCooldownMs && now - t.lastBlastAt > 600) {
+        t.lastPushAt = now; t.sizeHist = [];
+        ev.push({ type: 'push', x: t.palm.x, y: t.palm.y });
+      }
+
+      // Snap: thumb on the middle fingertip, then they spring apart quickly.
+      if (a.snapReady) { t.snapReadyAt = now; t.snapFrom = { x: a.thumbTip.x, y: a.thumbTip.y }; }
+      else if (t.snapFrom && a.snapDist > CFG.snapApart) {
+        if (now - t.snapReadyAt <= CFG.snapReleaseMs) ev.push({ type: 'snap', x: t.snapFrom.x, y: t.snapFrom.y });
+        t.snapFrom = null;
+      }
+
+      // Pointing (laser) and the path of the fingertip (portal)
+      t.pointCount = a.point ? t.pointCount + 1 : 0;
+      if (!t.pointing && t.pointCount >= CFG.pointFrames) { t.pointing = true; t.trail = []; ev.push({ type: 'pointStart' }); }
+      if (t.pointing && !a.point) { t.pointing = false; t.trail = []; ev.push({ type: 'pointEnd' }); }
+      if (t.pointing) {
+        t.trail.push({ x: t.pos.x, y: t.pos.y, t: now });
+        while (t.trail.length && now - t.trail[0].t > CFG.trailMs) t.trail.shift();
+        var c = findCircle(t.trail);
+        if (c && now - t.lastCircleAt > CFG.circleCooldownMs) {
+          t.lastCircleAt = now; t.trail = [];
+          ev.push({ type: 'circle', x: c.x, y: c.y, r: c.r });
+        }
+      }
+
       // Swipe: open palm moving fast sideways
       if (a.open && !t.pinching && Math.abs(t.vel.x) > CFG.swipeSpeed && Math.abs(t.vel.x) > Math.abs(t.vel.y) * 1.8 &&
           now - t.lastSwipeAt > CFG.swipeCooldownMs) {
@@ -170,6 +266,8 @@
       var ev = [];
       if (t.pinching) { t.pinching = false; ev.push({ type: 'pinchEnd', x: t.pos.x, y: t.pos.y, vx: 0, vy: 0 }); }
       t.fist = false; t.armed = false; t.charge = 0;
+      if (t.pointing) { t.pointing = false; ev.push({ type: 'pointEnd' }); }
+      t.trail = []; t.snapFrom = null; t.sizeHist = [];
       return ev;
     };
     return t;
@@ -205,7 +303,21 @@
       [0.48, -0.85], [0.52, -1.18], [0.55, -1.38], [0.57, -1.52]
     ];
     var pts = base.map(function (p) { return [p[0], p[1]]; });
-    if (pose === 'fist' || pose === 'pinch') {
+    if (pose === 'point' || pose === 'snap') {
+      var curl2 = function (m, a, b, c) {
+        var mx = pts[m][0], my = pts[m][1];
+        pts[a] = [mx, my - 0.32]; pts[b] = [mx + 0.02 * Math.sign(mx || 1), my - 0.12]; pts[c] = [mx, my + 0.42];
+      };
+      curl2(13, 14, 15, 16); curl2(17, 18, 19, 20);
+      if (pose === 'point') {
+        curl2(9, 10, 11, 12);
+        pts[2] = [-0.45, -0.5]; pts[3] = [-0.3, -0.62]; pts[4] = [-0.12, -0.66]; // thumb tucked
+      } else {
+        curl2(5, 6, 7, 8);
+        pts[10] = [0, -1.45]; pts[11] = [-0.1, -1.62]; pts[12] = [-0.25, -1.6]; // middle bent toward the thumb
+        pts[2] = [-0.5, -0.6]; pts[3] = [-0.5, -1.0]; pts[4] = [-0.3, -1.55];  // thumb pressed on it
+      }
+    } else if (pose === 'fist' || pose === 'pinch') {
       // curl middle, ring, little finger (index too for a fist)
       var curl = function (m, a, b, c) {
         var mx = pts[m][0], my = pts[m][1];
@@ -230,7 +342,7 @@
     });
   }
 
-  var api = { makeHand: makeHand, analyzeHand: analyzeHand, createTracker: createTracker, matchHands: matchHands, CFG: CFG, dist: dist, clamp: clamp };
+  var api = { findCircle: findCircle, makeHand: makeHand, analyzeHand: analyzeHand, createTracker: createTracker, matchHands: matchHands, CFG: CFG, dist: dist, clamp: clamp };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.JarvisGestures = api;
 })(this);

@@ -1,5 +1,5 @@
 /* Jarvis HUD - main app.
-   Camera -> MediaPipe hand landmarks -> gestures.js -> panels, core and effects.
+   Camera -> MediaPipe hand landmarks -> gestures.js -> panels, core, powers and effects.
    Everything runs in the browser. Nothing is uploaded. */
 (function () {
   'use strict';
@@ -15,8 +15,8 @@
 
   var THEMES = [
     { name: 'ARC BLUE', c: '#38e1ff', rgb: '56, 225, 255' },
-    { name: 'GAMMA GREEN', c: '#3dff9a', rgb: '61, 255, 154' },
-    { name: 'MARK GOLD', c: '#ffc23d', rgb: '255, 194, 61' }
+    { name: 'PLASMA GREEN', c: '#3dff9a', rgb: '61, 255, 154' },
+    { name: 'SOLAR GOLD', c: '#ffc23d', rgb: '255, 194, 61' }
   ];
 
   var BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
@@ -27,6 +27,7 @@
   var el = {
     stage: $('stage'), cam: $('cam'), hud: $('hud'), panels: $('panels'), flash: $('flash'),
     topbar: $('topbar'), clock: $('tb-clock'), hands: $('tb-hands'), fps: $('tb-fps'), mode: $('tb-mode'),
+    power: $('tb-power'), mic: $('tb-mic'), voiceOpt: $('opt-voice'),
     bootlog: $('bootlog'), toast: $('toast'), hints: $('hints'), watermark: $('watermark'),
     start: $('start'), name: $('name'), btnStart: $('btn-start'), btnDemo: $('btn-demo'), startlog: $('startlog')
   };
@@ -51,9 +52,18 @@
     fps: 0, frames: 0, fpsAt: 0,
     lastT: 0, bootAt: 0,
     injected: null,
-    demo: { x: 0, y: 0, down: false, fist: false, two: false, active: false, touches: [] },
+    demo: { x: 0, y: 0, down: false, fist: false, two: false, point: false, active: false, touches: [] },
     landmarker: null, lastVideoTime: -1, lastResult: null,
-    ringSpin: {}
+    ringSpin: {},
+    // powers
+    powers: true,
+    counts: { smash: 0, energy: 0, snap: 0, field: 0, portal: 0, lift: 0, laser: 0 },
+    lastPower: '', lastPowerAt: -1e9,
+    quakes: [], orbs: [], portals: [], debris: [], sparks: [],
+    field: null, fieldA: 0,
+    lift: 0, lifting: false,
+    lasers: {},
+    voice: { on: false, rec: null, supported: !!(window.SpeechRecognition || window.webkitSpeechRecognition) }
   };
 
   // ---------------------------------------------------------------- sound
@@ -94,6 +104,18 @@
       armed: function () { tone(1600, 1600, 0.08, 'sine', 0.05); },
       blast: function () { noise(0.6, 0.35); tone(140, 40, 0.5, 'sine', 0.3); },
       swipe: function () { tone(300, 1200, 0.14, 'triangle', 0.05); tone(600, 2400, 0.14, 'sine', 0.03); },
+      smash: function () { noise(0.9, 0.5); tone(90, 28, 0.8, 'sine', 0.45); tone(220, 60, 0.3, 'square', 0.05); },
+      energy: function () { tone(200, 1800, 0.25, 'sawtooth', 0.06); noise(0.4, 0.2); tone(1800, 300, 0.5, 'sine', 0.08); },
+      snap: function () { noise(0.06, 0.35); tone(2400, 3200, 0.05, 'square', 0.04); tone(900, 2600, 0.3, 'sine', 0.04); },
+      field: function () { tone(110, 220, 0.6, 'triangle', 0.08); tone(330, 440, 0.6, 'sine', 0.04); },
+      portal: function () { tone(120, 900, 1.1, 'sine', 0.08); tone(240, 1800, 1.1, 'triangle', 0.03); },
+      lift: function () { tone(200, 600, 0.9, 'sine', 0.06); },
+      laser: function () { tone(1400, 2200, 0.08, 'square', 0.03); tone(2200, 900, 0.18, 'sawtooth', 0.03); },
+      powerUp: function () {
+        [0, 110, 220, 330, 440].forEach(function (d, i) { setTimeout(function () { tone(300 + i * 180, 600 + i * 300, 0.18, 'sawtooth', 0.04); }, d); });
+        setTimeout(function () { noise(0.5, 0.2); }, 520);
+      },
+      powerDown: function () { tone(900, 120, 0.6, 'sawtooth', 0.04); },
       boot: function () {
         [0, 120, 240, 420].forEach(function (d, i) {
           setTimeout(function () { tone(500 + i * 220, 0, 0.12, 'sine', 0.06); }, d);
@@ -145,10 +167,20 @@
   var PANEL_DEFS = [
     { id: 'systems', title: 'SYSTEMS', side: 'l', y: 0.11, w: 270, h: 228, open: true },
     { id: 'motion', title: 'MOTION TRACE', side: 'r', y: 0.11, w: 290, h: 178, open: true },
+    { id: 'powers', title: 'POWERS', side: 'r', y: 0.36, w: 290, h: 176, open: false },
     { id: 'radar', title: 'RADAR', side: 'l', y: 0.6, w: 230, h: 238, open: false },
     { id: 'doom', title: 'DOOMSDAY COUNTDOWN', side: 'r', y: 0.6, w: 300, h: 158, open: false }
   ];
   var HEADER_H = 40;
+  var POWER_LIST = [
+    ['smash', 'GROUND SMASH', 'slam a fist down'],
+    ['energy', 'ENERGY BLAST', 'push an open palm at the camera'],
+    ['snap', 'SCATTER', 'snap your fingers'],
+    ['field', 'FORCE FIELD', 'pull two open hands apart'],
+    ['portal', 'PORTAL', 'point and draw a circle'],
+    ['lift', 'LEVITATE', 'raise an open palm slowly'],
+    ['laser', 'LASER', 'point one finger']
+  ];
 
   function bars(rows) {
     return rows.map(function (r) {
@@ -171,6 +203,10 @@
         body = '<canvas data-c="motion" height="110"></canvas><div class="kv"><span>HAND A <b data-k="spdA">0</b> px/s</span><span>HAND B <b data-k="spdB">0</b> px/s</span></div>';
       } else if (d.id === 'radar') {
         body = '<canvas data-c="radar" height="170"></canvas>';
+      } else if (d.id === 'powers') {
+        body = POWER_LIST.map(function (q) {
+          return '<div class="pw-row" data-pw="' + q[0] + '"><b>' + q[1] + '</b><span>' + q[2] + '</span><i data-k="n-' + q[0] + '">0</i></div>';
+        }).join('') + '<div class="kv"><span>POWERS <b data-k="pwon">ON</b></span><span>VOICE <b data-k="voice">OFF</b></span></div>';
       } else if (d.id === 'doom') {
         body = '<div class="count" data-k="count">--:--:--:--</div><div class="count-sub" data-k="countsub">DAYS HRS MIN SEC TO RELEASE (INDIA)</div>';
       }
@@ -192,6 +228,7 @@
     p.querySelectorAll('[data-bar]').forEach(function (n) { r['bar:' + n.dataset.bar] = n; });
     p.querySelectorAll('[data-val]').forEach(function (n) { r['val:' + n.dataset.val] = n; });
     p.querySelectorAll('[data-k]').forEach(function (n) { r[n.dataset.k] = n; });
+    p.querySelectorAll('[data-pw]').forEach(function (n) { r['pw:' + n.dataset.pw] = n; });
     return r;
   }
 
@@ -290,9 +327,155 @@
     S.holo.vy += 6 * Math.max(0.2, 1 - hd / S.W); S.holo.pulse = 1;
     flash();
     Snd.blast();
-    toast('REPULSOR FIRED  ' + S.blasts);
+    toast('PULSE FIRED  ' + S.blasts);
   }
   function ripple(x, y) { S.ripples.push({ x: x, y: y, r: 6, a: 1 }); }
+
+  // ---------------------------------------------------------------- powers
+  function usedPower(id, label) {
+    S.counts[id]++; S.lastPower = id; S.lastPowerAt = performance.now();
+    if (label) toast(label);
+  }
+  function burst(x, y, n, speed, life, white) {
+    for (var i = 0; i < n; i++) {
+      var ang = Math.random() * Math.PI * 2, sp = speed * (0.3 + Math.random() * 0.9);
+      S.particles.push({ x: x, y: y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, life: life * (0.6 + Math.random() * 0.7), t: 0, w: white && Math.random() < 0.4 });
+    }
+  }
+  function pushPanels(x, y, force, reach) {
+    S.panels.forEach(function (p) {
+      if (p.grabBy) return;
+      var cx = p.x + p.w * S.ui / 2, cy = p.y + panelH(p) / 2, dx = cx - x, dy = cy - y, d = Math.hypot(dx, dy) || 1;
+      if (d < reach) { var f = force * (1 - d / reach); p.vx += dx / d * f; p.vy += dy / d * f; }
+    });
+  }
+  function pushDebris(x, y, force, reach) {
+    S.debris.forEach(function (b) {
+      var dx = b.x - x, dy = b.y - y, d = Math.hypot(dx, dy) || 1;
+      if (d < reach) { var f = force * (1 - d / reach); b.vx += dx / d * f; b.vy += dy / d * f; b.vr += (Math.random() - 0.5) * 8; }
+    });
+  }
+
+  // Fist slammed down: the floor cracks and a shockwave runs along it.
+  function groundSmash(x, y) {
+    var gy = S.H - 18;
+    var cracks = [];
+    for (var i = 0; i < 9; i++) {
+      var ang = -Math.PI + (i + 0.5) / 9 * Math.PI, pts = [[x, gy]], cx = x, cy = gy, len = 60 + Math.random() * 160;
+      for (var k = 0; k < 6; k++) {
+        cx += Math.cos(ang + (Math.random() - 0.5) * 0.9) * len / 6; cy += Math.sin(ang + (Math.random() - 0.5) * 0.9) * len / 6 * 0.5;
+        pts.push([cx, cy]);
+      }
+      cracks.push(pts);
+    }
+    S.quakes.push({ x: x, gy: gy, fy: y, t: 0, cracks: cracks });
+    for (var j = 0; j < 80; j++) {
+      var sx = x + (Math.random() - 0.5) * 260;
+      S.particles.push({ x: sx, y: gy, vx: (sx - x) * 2.5, vy: -200 - Math.random() * 700, life: 0.6 + Math.random() * 0.6, t: 0, g: 1400 });
+    }
+    pushPanels(x, S.H + 200, 2200, Math.max(S.W, S.H) * 0.9);
+    S.debris.forEach(function (b) { var d = Math.abs(b.x - x); b.vy -= 400 + 900 * Math.max(0, 1 - d / S.W); b.vr += (Math.random() - 0.5) * 10; });
+    S.holo.vy += 3; S.holo.pulse = 1;
+    flash(); el.stage.classList.remove('quake'); void el.stage.offsetWidth; el.stage.classList.add('quake');
+    Snd.smash();
+    usedPower('smash', 'GROUND SMASH');
+  }
+
+  // Open palm pushed at the camera: a ball of energy bursts out of it.
+  function energyBlast(x, y) {
+    S.orbs.push({ x: x, y: y, t: 0 });
+    S.waves.push({ x: x, y: y, r: 20, a: 1 }, { x: x, y: y, r: 8, a: 1, slow: true }, { x: x, y: y, r: 2, a: 0.7, slow: true });
+    burst(x, y, 110, 1300, 0.9, true);
+    pushPanels(x, y, 2600, Math.max(S.W, S.H) * 0.7);
+    pushDebris(x, y, 1600, Math.max(S.W, S.H) * 0.7);
+    S.holo.vy += 5; S.holo.pulse = 1;
+    flash();
+    Snd.energy();
+    usedPower('energy', 'ENERGY BLAST');
+  }
+
+  // Finger snap: sparks fly everywhere, debris scatters and portals close.
+  function snapScatter(x, y) {
+    for (var i = 0; i < 160; i++) {
+      var ang = Math.random() * Math.PI * 2, sp = 200 + Math.random() * 1400;
+      S.sparks.push({ x: x, y: y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, t: 0, life: 0.6 + Math.random() * 0.9, hue: Math.random() < 0.35 ? 'w' : 'c' });
+    }
+    S.ripples.push({ x: x, y: y, r: 4, a: 1 }, { x: x, y: y, r: 14, a: 0.8 });
+    pushDebris(x, y, 1400, Math.max(S.W, S.H));
+    S.portals.forEach(function (q) { q.closing = true; });
+    Snd.snap();
+    usedPower('snap', 'SCATTER');
+  }
+
+  function openPortal(x, y, r) {
+    if (S.portals.length >= 3) S.portals.shift();
+    S.portals.push({ x: x, y: y, r: Math.max(60, Math.min(r * 1.4, Math.min(S.W, S.H) * 0.3)), t: 0, life: 8, closing: false, k: 0, spin: 0 });
+    Snd.portal();
+    usedPower('portal', 'PORTAL OPEN');
+  }
+
+  function spawnDebris() {
+    var n = 16;
+    for (var i = 0; i < n; i++) {
+      var sz = 8 + Math.random() * 18, pts = [], m = 5 + Math.floor(Math.random() * 3);
+      for (var k = 0; k < m; k++) { var a = k / m * Math.PI * 2; pts.push([Math.cos(a) * sz * (0.6 + Math.random() * 0.5), Math.sin(a) * sz * (0.6 + Math.random() * 0.5)]); }
+      S.debris.push({ x: S.W * (0.06 + 0.88 * (i + Math.random()) / n), y: S.H - 14, vx: 0, vy: 0, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 1.5,
+        size: sz, pts: pts, h: 0.35 + Math.random() * 0.65, phase: Math.random() * 6, rest: 0 });
+    }
+  }
+
+  function setPowers(on, quiet) {
+    if (S.powers === on) { if (!quiet) toast(on ? 'POWERS ALREADY ONLINE' : 'POWERS ALREADY OFFLINE'); return; }
+    S.powers = on;
+    if (on) {
+      (S.visible || []).forEach(function (t) { S.waves.push({ x: t.palm.x, y: t.palm.y, r: 10, a: 1 }); burst(t.palm.x, t.palm.y, 50, 900, 0.7, true); });
+      S.waves.push({ x: S.W / 2, y: S.H / 2, r: 10, a: 1 }, { x: S.W / 2, y: S.H / 2, r: 4, a: 0.8, slow: true });
+      flash(); Snd.powerUp();
+      toast('POWERS ONLINE');
+      if (!quiet) speak('Power systems online.');
+    } else {
+      S.field = null; S.portals.forEach(function (q) { q.closing = true; }); S.lift = 0;
+      Snd.powerDown(); toast('POWERS OFFLINE');
+    }
+  }
+
+  // Optional voice switch: say "power up" or "power down". Uses the browser's own
+  // speech recognition, so it only works where the browser offers it.
+  function startVoice() {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { S.voice.on = false; toast('VOICE NOT AVAILABLE IN THIS BROWSER'); return; }
+    if (S.voice.rec) return;
+    var rec;
+    try { rec = new SR(); } catch (e) { toast('VOICE NOT AVAILABLE'); return; }
+    rec.continuous = true; rec.interimResults = false; rec.lang = 'en-IN';
+    rec.onresult = function (ev) {
+      for (var i = ev.resultIndex; i < ev.results.length; i++) {
+        handleSpeech(ev.results[i][0].transcript);
+      }
+    };
+    rec.onerror = function (ev) {
+      if (ev && (ev.error === 'not-allowed' || ev.error === 'service-not-allowed' || ev.error === 'audio-capture')) {
+        S.voice.on = false; S.voice.rec = null; toast('VOICE BLOCKED: CHECK THE MICROPHONE PERMISSION');
+      }
+    };
+    rec.onend = function () {
+      if (S.voice.on && S.voice.rec === rec) setTimeout(function () { try { rec.start(); } catch (e) { /* already running */ } }, 300);
+      else if (S.voice.rec === rec) S.voice.rec = null;
+    };
+    S.voice.rec = rec; S.voice.on = true;
+    try { rec.start(); toast('VOICE ON: SAY POWER UP'); } catch (e) { S.voice.on = false; S.voice.rec = null; toast('VOICE NOT AVAILABLE'); }
+  }
+  function stopVoice() {
+    S.voice.on = false;
+    var rec = S.voice.rec; S.voice.rec = null;
+    if (rec) { try { rec.stop(); } catch (e) { /* ignore */ } }
+    toast('VOICE OFF');
+  }
+  function handleSpeech(text) {
+    var w = (text || '').toLowerCase();
+    if (/power(ed)?\s*-?\s*up|powerup/.test(w)) setPowers(true);
+    else if (/power(ed)?\s*-?\s*down|powerdown/.test(w)) setPowers(false);
+  }
 
   // ---------------------------------------------------------------- input sources
   function demoHands() {
@@ -305,7 +488,7 @@
       return out;
     }
     if (!d.active) return out;
-    var pose = d.fist ? 'fist' : d.down ? 'pinch' : 'open';
+    var pose = d.fist ? 'fist' : d.down ? 'pinch' : d.point ? 'point' : 'open';
     out.push(G.makeHand(d.x, d.y, size, pose, S.W, S.H, false));
     if (d.two) out.push(G.makeHand(S.W - d.x, d.y, size, pose, S.W, S.H, true));
     return out;
@@ -399,9 +582,16 @@
       case 'fistStart': Snd.charge(); break;
       case 'armed': Snd.armed(); break;
       case 'blast': blastAt(e.x, e.y); break;
+      case 'smash': if (S.powers) groundSmash(e.x, e.y); break;
+      case 'push': if (S.powers) energyBlast(e.x, e.y); break;
+      case 'snap': if (S.powers) snapScatter(e.x, e.y); break;
+      case 'circle': if (S.powers) openPortal(e.x, e.y, e.r); break;
+      case 'pointStart': if (S.powers) { Snd.laser(); usedPower('laser'); } break;
       case 'swipe':
-        // no colour change in demo mode, or while the palm is spinning the core
-        if (S.mode === 'demo' || nearHolo(t.palm.x, t.palm.y, 1.3)) break;
+        // no colour change in demo mode, while the palm is spinning the core,
+        // or while both hands are open (that is the force field)
+        var openHands = (S.visible || []).filter(function (q) { return q.a && q.a.open && !q.pinching; }).length;
+        if (S.mode === 'demo' || nearHolo(t.palm.x, t.palm.y, 1.3) || openHands >= 2 || S.field) break;
         setTheme(S.theme + e.dir); Snd.swipe(); toast(THEMES[S.theme].name);
         break;
     }
@@ -473,10 +663,18 @@
     h.ry += h.vy * dt; h.rx += h.vx * dt;
     h.pulse = Math.max(0, h.pulse - dt * 1.8);
 
+    updatePowers(now, dt, vis);
+
     // effects
     S.particles = S.particles.filter(function (q) {
-      q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.96; q.vy *= 0.96; return q.t < q.life;
+      q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.96; q.vy *= 0.96; if (q.g) q.vy += q.g * dt;
+      return q.t < q.life;
     });
+    S.sparks = S.sparks.filter(function (q) {
+      q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 0.93; q.vy = q.vy * 0.93 + 260 * dt; return q.t < q.life;
+    });
+    S.quakes = S.quakes.filter(function (q) { q.t += dt; return q.t < 1.4; });
+    S.orbs = S.orbs.filter(function (o) { o.t += dt; return o.t < 0.8; });
     S.waves = S.waves.filter(function (w) { w.r += (w.slow ? 500 : 1400) * dt; w.a -= dt * (w.slow ? 1.1 : 1.6); return w.a > 0; });
     S.ripples = S.ripples.filter(function (r) { r.r += 160 * dt; r.a -= dt * 2.2; return r.a > 0; });
 
@@ -486,6 +684,147 @@
       var arr = S.speedHist[i];
       arr.push(t ? Math.min(t.speed, 4000) : 0);
       if (arr.length > 140) arr.shift();
+    });
+  }
+
+  function distToSeg(px, py, ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy || 1;
+    var u = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L));
+    var qx = ax + u * dx, qy = ay + u * dy;
+    return { d: Math.hypot(px - qx, py - qy), qx: qx, qy: qy, u: u };
+  }
+
+  function updatePowers(now, dt, vis) {
+    var on = S.powers;
+    var openHands = vis.filter(function (t) { return t.a && t.a.open && !t.pinching && !t.fist; });
+
+    // Force field: two open hands, pulled wide apart
+    var want = null;
+    if (on && openHands.length >= 2) {
+      var A = openHands[0], B = openHands[1];
+      var d = Math.hypot(A.palm.x - B.palm.x, A.palm.y - B.palm.y);
+      if (d > Math.max(S.W, S.H) * 0.28) want = { ax: A.palm.x, ay: A.palm.y, bx: B.palm.x, by: B.palm.y, d: d };
+    }
+    if (want && !S.field) { Snd.field(); usedPower('field', 'FORCE FIELD'); }
+    if (want) S.field = want;
+    S.fieldA = Math.max(0, Math.min(1, S.fieldA + (want ? dt * 4 : -dt * 3)));
+    if (!want && S.fieldA === 0) S.field = null;
+    if (S.field && S.fieldA > 0.3) {
+      var f = S.field, nx = -(f.by - f.ay), ny = f.bx - f.ax, nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+      var bounce = function (q, keep) {
+        var r = distToSeg(q.x, q.y, f.ax, f.ay, f.bx, f.by);
+        if (r.d < 16 && r.u > 0.02 && r.u < 0.98) {
+          var side = (q.x - r.qx) * nx + (q.y - r.qy) * ny >= 0 ? 1 : -1;
+          var vn = q.vx * nx + q.vy * ny;
+          if (vn * side < 0) { q.vx -= 2 * vn * nx * keep; q.vy -= 2 * vn * ny * keep; }
+          q.x = r.qx + nx * side * 17; q.y = r.qy + ny * side * 17;
+          return true;
+        }
+        return false;
+      };
+      S.particles.forEach(function (q) { bounce(q, 1); });
+      S.sparks.forEach(function (q) { bounce(q, 1); });
+      S.debris.forEach(function (q) { if (bounce(q, 0.8)) q.vr += 2; });
+      S.panels.forEach(function (p) {
+        if (p.grabBy) return;
+        var cx = p.x + p.w * S.ui / 2, cy = p.y + panelH(p) / 2, r = distToSeg(cx, cy, f.ax, f.ay, f.bx, f.by);
+        if (r.d < 70 && r.u > 0.05 && r.u < 0.95) {
+          var side = (cx - r.qx) * nx + (cy - r.qy) * ny >= 0 ? 1 : -1;
+          p.vx += nx * side * 900 * dt * 10; p.vy += ny * side * 900 * dt * 10;
+        }
+      });
+    }
+
+    // Levitate: an open palm rising slowly (not over the core, not in a force field)
+    var rising = false, dropping = false;
+    if (on && openHands.length === 1) {
+      var t = openHands[0];
+      if (!nearHolo(t.palm.x, t.palm.y, 1.35)) {
+        if (t.vel.y < -60 && t.vel.y > -650 && Math.abs(t.vel.x) < 450) rising = true;
+        if (t.vel.y > 250) dropping = t.vel.y > 900 ? 3 : 1.2;
+      }
+    }
+    // rising lifts, lowering the palm drops, a still hand keeps things floating a while
+    if (rising) S.lift = Math.min(1, S.lift + dt * 0.8);
+    else if (dropping) S.lift = Math.max(0, S.lift - dt * dropping);
+    else S.lift = Math.max(0, S.lift - dt * (vis.length ? 0.1 : 0.4));
+    if (!on) S.lift = 0;
+    if (S.lift > 0.02 && !S.debris.length) spawnDebris();
+    if (S.lift > 0.15 && !S.lifting) { S.lifting = true; Snd.lift(); usedPower('lift', 'LEVITATE'); }
+    if (S.lift < 0.02) S.lifting = false;
+    var floor = S.H - 12;
+    S.debris.forEach(function (b) {
+      if (S.lift > 0.02) {
+        var ty = floor - 10 - S.lift * S.H * 0.62 * b.h + Math.sin(now / 650 + b.phase) * 10;
+        b.vy += (ty - b.y) * 6 * dt; b.vy *= Math.exp(-dt * 2.2);
+        b.vx += Math.sin(now / 900 + b.phase * 3) * 20 * dt; b.vx *= Math.exp(-dt * 1.5);
+        b.rest = 0;
+      } else {
+        b.vy += 1700 * dt; b.vx *= Math.exp(-dt * 1.2);
+      }
+      b.x += b.vx * dt; b.y += b.vy * dt; b.rot += b.vr * dt; b.vr *= Math.exp(-dt * 0.8);
+      if (b.y > floor) { b.y = floor; b.vy = -Math.abs(b.vy) * 0.35; if (Math.abs(b.vy) < 40) b.vy = 0; b.rest += dt; }
+      if (b.x < 10) { b.x = 10; b.vx = Math.abs(b.vx) * 0.6; }
+      if (b.x > S.W - 10) { b.x = S.W - 10; b.vx = -Math.abs(b.vx) * 0.6; }
+      if (b.y < 50) { b.y = 50; b.vy = Math.abs(b.vy) * 0.5; }
+    });
+    // debris that has lain on the floor a while fades away
+    S.debris = S.debris.filter(function (b) { return b.rest < 3; });
+
+    // Laser: a pointing finger fires a beam, and its path leaves a trail
+    var live = {};
+    vis.forEach(function (t) {
+      if (!on || !t.pointing) return;
+      live[t.id] = true;
+      var P = t.a.points, dx = P[8].x - P[5].x, dy = P[8].y - P[5].y, dl = Math.hypot(dx, dy) || 1;
+      dx /= dl; dy /= dl;
+      var L = S.lasers[t.id] || (S.lasers[t.id] = { trail: [] });
+      var x0 = P[8].x, y0 = P[8].y, step = 14, hit = null, x = x0, y = y0, maxL = Math.hypot(S.W, S.H);
+      for (var s2 = 0; s2 < maxL; s2 += step) {
+        x = x0 + dx * s2; y = y0 + dy * s2;
+        if (x < 0 || y < 0 || x > S.W || y > S.H) break;
+        if (s2 > 30) {
+          var p = panelAt(x, y);
+          if (p) { hit = { kind: 'panel', p: p }; break; }
+          if (nearHolo(x, y, 0.9)) { hit = { kind: 'core' }; break; }
+        }
+      }
+      L.x0 = x0; L.y0 = y0; L.x1 = x; L.y1 = y; L.hit = hit; L.seen = now;
+      L.trail.push({ x: x0, y: y0, t: now });
+      while (L.trail.length && now - L.trail[0].t > 600) L.trail.shift();
+      if (hit) {
+        if (Math.random() < 0.7) S.particles.push({ x: x, y: y, vx: (Math.random() - 0.5) * 500 - dx * 200, vy: (Math.random() - 0.5) * 500 - dy * 200, life: 0.25 + Math.random() * 0.3, t: 0, w: true });
+        if (hit.kind === 'panel' && !hit.p.grabBy) { hit.p.vx += dx * 1400 * dt; hit.p.vy += dy * 1400 * dt; }
+        if (hit.kind === 'core') { S.holo.pulse = Math.max(S.holo.pulse, 0.6); S.holo.vy += 2 * dt; }
+      }
+      // debris in the beam gets knocked along it
+      S.debris.forEach(function (b) {
+        var r = distToSeg(b.x, b.y, x0, y0, x, y);
+        if (r.d < b.size + 6) { b.vx += dx * 900 * dt; b.vy += dy * 900 * dt; b.vr += 3 * dt; }
+      });
+    });
+    Object.keys(S.lasers).forEach(function (id) {
+      var L = S.lasers[id];
+      if (!live[id]) { L.x0 = null; while (L.trail.length && now - L.trail[0].t > 600) L.trail.shift(); if (!L.trail.length) delete S.lasers[id]; }
+    });
+
+    // Portals: grow open, spin, pull sparks in, then close
+    S.portals = S.portals.filter(function (q) {
+      q.t += dt; q.spin += dt * 2.4;
+      if (q.t > q.life) q.closing = true;
+      q.k = q.closing ? Math.max(0, q.k - dt * 2.5) : Math.min(1, q.k + dt * 2.2);
+      var R = q.r * q.k;
+      var pull = function (o) {
+        var dx = q.x - o.x, dy = q.y - o.y, d = Math.hypot(dx, dy) || 1;
+        if (d < R * 2.2 && d > 4) { o.vx += dx / d * 1600 * dt + dy / d * 900 * dt; o.vy += dy / d * 1600 * dt - dx / d * 900 * dt; }
+      };
+      S.particles.forEach(pull); S.sparks.forEach(pull);
+      S.debris.forEach(function (b) { var dd = Math.hypot(q.x - b.x, q.y - b.y); if (dd < R * 1.6) pull(b); });
+      if (!q.closing && Math.random() < 0.9) {
+        var a = Math.random() * Math.PI * 2;
+        S.particles.push({ x: q.x + Math.cos(a) * R, y: q.y + Math.sin(a) * R, vx: -Math.sin(a) * 260, vy: Math.cos(a) * 260, life: 0.4 + Math.random() * 0.4, t: 0, w: Math.random() < 0.3 });
+      }
+      return !(q.closing && q.k === 0);
     });
   }
 
@@ -585,7 +924,7 @@
       ctx.lineTo(cxp + Math.cos(an) * r2, cyp + Math.sin(an) * r2); ctx.stroke();
     }
 
-    // repulsor charge
+    // pulse charge
     if (t.fist || t.charge > 0) {
       var ch = t.charge, rr = R * (0.25 + ch * 0.75);
       var g = ctx.createRadialGradient(cxp, cyp, 0, cxp, cyp, rr * 1.6);
@@ -614,7 +953,8 @@
     // live readout beside the hand
     var lx = cxp + R * 1.6, ly = cyp - R * 0.9;
     if (lx > S.W - 180) lx = cxp - R * 1.6 - 165;
-    var state = t.armed ? 'ARMED' : t.fist ? 'CHARGING' : t.pinching ? 'GRIP' : a.open ? 'OPEN' : 'TRACKING';
+    var state = t.armed ? 'ARMED' : t.fist ? 'CHARGING' : t.pinching ? 'GRIP' : (t.pointing && S.powers) ? 'LASER' :
+      (S.field && a.open && S.powers) ? 'FIELD' : (S.lifting && a.open) ? 'LIFT' : a.open ? 'OPEN' : 'TRACKING';
     var lines = [
       'HAND ' + (t.label || '?') + '  ' + state,
       'X ' + pad(Math.round(cxp / S.W * 100)) + '  Y ' + pad(Math.round(cyp / S.H * 100)),
@@ -637,12 +977,179 @@
     });
     S.particles.forEach(function (q) {
       var al = 1 - q.t / q.life;
-      ctx.fillStyle = q.t < 0.08 ? 'rgba(255,255,255,' + al + ')' : rgba(al);
+      ctx.fillStyle = (q.t < 0.08 || q.w) ? 'rgba(255,255,255,' + al + ')' : rgba(al);
       ctx.fillRect(q.x - 2, q.y - 2, 4, 4);
+    });
+    S.sparks.forEach(function (q) {
+      var al = 1 - q.t / q.life;
+      ctx.strokeStyle = q.hue === 'w' ? 'rgba(255,255,255,' + al + ')' : rgba(al);
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(q.x - q.vx * 0.025, q.y - q.vy * 0.025); ctx.stroke();
+    });
+    S.orbs.forEach(function (o) {
+      var k = o.t / 0.8, R = 40 + k * Math.max(S.W, S.H) * 0.45;
+      var g = ctx.createRadialGradient(o.x, o.y, 0, o.x, o.y, R);
+      g.addColorStop(0, 'rgba(255,255,255,' + (0.9 * (1 - k)) + ')');
+      g.addColorStop(0.25, rgba(0.55 * (1 - k)));
+      g.addColorStop(0.7, rgba(0.18 * (1 - k)));
+      g.addColorStop(1, rgba(0));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(o.x, o.y, R, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,' + (1 - k) + ')'; ctx.lineWidth = 3;
+      for (var i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(o.x, o.y, R * (0.35 + i * 0.22), o.t * 6 + i, o.t * 6 + i + 2.2); ctx.stroke(); }
+    });
+    S.quakes.forEach(function (q) {
+      var k = q.t / 1.4, a = 1 - k;
+      ctx.strokeStyle = 'rgba(255,255,255,' + a + ')'; ctx.lineWidth = 2;
+      q.cracks.forEach(function (c) {
+        ctx.beginPath(); ctx.moveTo(c[0][0], c[0][1]);
+        var upto = Math.min(c.length, 1 + Math.ceil(k * 30));
+        for (var i = 1; i < upto; i++) ctx.lineTo(c[i][0], c[i][1]);
+        ctx.stroke();
+      });
+      // shockwave running along the floor, both ways
+      var run = k * S.W * 0.9;
+      ctx.strokeStyle = rgba(a); ctx.lineWidth = 6;
+      [-1, 1].forEach(function (dir) {
+        var x = q.x + dir * run;
+        ctx.beginPath(); ctx.ellipse(x, q.gy, 30 + k * 60, 10 + k * 18, 0, Math.PI, Math.PI * 2); ctx.stroke();
+      });
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.ellipse(q.x, q.gy, run * 0.6 + 20, 16 + k * 50, 0, Math.PI, Math.PI * 2); ctx.stroke();
+      // impact flash where the fist came down
+      var g = ctx.createRadialGradient(q.x, q.gy, 0, q.x, q.gy, 200);
+      g.addColorStop(0, 'rgba(255,255,255,' + (0.6 * a * a) + ')'); g.addColorStop(1, rgba(0));
+      ctx.fillStyle = g; ctx.fillRect(q.x - 200, q.gy - 200, 400, 220);
     });
     S.ripples.forEach(function (r) {
       ctx.strokeStyle = rgba(r.a); ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2); ctx.stroke();
+    });
+    ctx.restore();
+  }
+
+  function drawPortals(now) {
+    if (!S.portals.length) return;
+    ctx.save();
+    S.portals.forEach(function (q) {
+      var R = q.r * q.k;
+      if (R < 2) return;
+      // dark centre that glows at the edge
+      var g = ctx.createRadialGradient(q.x, q.y, R * 0.1, q.x, q.y, R);
+      g.addColorStop(0, 'rgba(0,0,0,0.75)'); g.addColorStop(0.75, 'rgba(2,10,18,0.55)'); g.addColorStop(1, rgba(0.35));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(q.x, q.y, R, 0, Math.PI * 2); ctx.fill();
+      ctx.globalCompositeOperation = 'lighter';
+      // swirl arms
+      ctx.lineWidth = 2;
+      for (var arm = 0; arm < 5; arm++) {
+        ctx.strokeStyle = rgba(0.45);
+        ctx.beginPath();
+        for (var s2 = 0; s2 <= 24; s2++) {
+          var u = s2 / 24, ang = q.spin * (arm % 2 ? -1 : 1) * 0.6 + arm * 1.256 + u * 3.4, rr = R * (0.15 + u * 0.82);
+          var x = q.x + Math.cos(ang) * rr, y = q.y + Math.sin(ang) * rr;
+          if (s2) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        }
+        ctx.stroke();
+      }
+      // spinning rim
+      ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      for (var k = 0; k < 4; k++) { ctx.beginPath(); ctx.arc(q.x, q.y, R, q.spin * 1.7 + k * 1.57, q.spin * 1.7 + k * 1.57 + 0.9); ctx.stroke(); }
+      ctx.lineWidth = 2; ctx.strokeStyle = rgba(0.8);
+      ctx.beginPath(); ctx.arc(q.x, q.y, R * 1.08, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([3, 9]);
+      ctx.beginPath(); ctx.arc(q.x, q.y, R * 1.2, -q.spin, -q.spin + Math.PI * 1.7); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalCompositeOperation = 'source-over';
+    });
+    ctx.restore();
+  }
+
+  function drawDebris(now) {
+    if (!S.debris.length) return;
+    ctx.save();
+    S.debris.forEach(function (b) {
+      var a = b.rest > 2 ? Math.max(0, 1 - (b.rest - 2)) : 1;
+      ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.rot);
+      ctx.fillStyle = 'rgba(8,22,32,' + (0.85 * a) + ')';
+      ctx.strokeStyle = rgba(0.9 * a); ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      b.pts.forEach(function (p, i) { if (i) ctx.lineTo(p[0], p[1]); else ctx.moveTo(p[0], p[1]); });
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.restore();
+      if (S.lift > 0.05 && b.rest === 0) {
+        // glow underneath while floating
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = rgba(0.12 * S.lift); ctx.beginPath(); ctx.ellipse(b.x, b.y + b.size + 6, b.size * 1.1, 4, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.globalCompositeOperation = 'source-over';
+      }
+    });
+    ctx.restore();
+  }
+
+  function drawField(now) {
+    var f = S.field;
+    if (!f || S.fieldA <= 0) return;
+    var a = S.fieldA, dx = f.bx - f.ax, dy = f.by - f.ay, L = Math.hypot(dx, dy) || 1, ang = Math.atan2(dy, dx);
+    var thick = 46 + Math.sin(now / 120) * 4;
+    ctx.save();
+    ctx.translate(f.ax, f.ay); ctx.rotate(ang);
+    ctx.globalCompositeOperation = 'lighter';
+    var g = ctx.createLinearGradient(0, -thick, 0, thick);
+    g.addColorStop(0, rgba(0)); g.addColorStop(0.5, rgba(0.28 * a)); g.addColorStop(1, rgba(0));
+    ctx.fillStyle = g; ctx.fillRect(0, -thick, L, thick * 2);
+    // hexagon cells
+    ctx.strokeStyle = rgba(0.55 * a); ctx.lineWidth = 1.2;
+    var hs = 13, row = 0;
+    for (var y = -thick + 8; y < thick - 4; y += hs * 1.5, row++) {
+      for (var x = (row % 2) * hs * 0.87 + hs; x < L - hs; x += hs * 1.74) {
+        var wob = Math.sin(now / 200 + x * 0.05 + y * 0.1) * 0.4 + 0.6;
+        ctx.globalAlpha = wob;
+        ctx.beginPath();
+        for (var k = 0; k < 6; k++) { var an = Math.PI / 6 + k * Math.PI / 3; var px = x + Math.cos(an) * hs * 0.8, py = y + Math.sin(an) * hs * 0.8; if (k) ctx.lineTo(px, py); else ctx.moveTo(px, py); }
+        ctx.closePath(); ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1;
+    // bright edges and the energy line between the palms
+    ctx.strokeStyle = 'rgba(255,255,255,' + (0.9 * a) + ')'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (var s2 = 0; s2 <= 40; s2++) { var u = s2 / 40, yy = Math.sin(u * 18 + now / 60) * 5 * Math.sin(u * Math.PI); if (s2) ctx.lineTo(u * L, yy); else ctx.moveTo(0, yy); }
+    ctx.stroke();
+    ctx.strokeStyle = rgba(0.8 * a); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0, -thick); ctx.lineTo(L, -thick); ctx.moveTo(0, thick); ctx.lineTo(L, thick); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.85 * a) + ')'; ctx.font = '11px "Share Tech Mono", monospace'; ctx.textAlign = 'center';
+    ctx.fillText('FORCE FIELD  ' + Math.round(L) + ' PX', (f.ax + f.bx) / 2, (f.ay + f.by) / 2 - thick - 10);
+    ctx.textAlign = 'left';
+  }
+
+  function drawLasers(now) {
+    var ids = Object.keys(S.lasers);
+    if (!ids.length) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ids.forEach(function (id) {
+      var L = S.lasers[id];
+      // trail left by the fingertip
+      for (var i = 1; i < L.trail.length; i++) {
+        var a = 1 - (now - L.trail[i].t) / 600;
+        if (a <= 0) continue;
+        ctx.strokeStyle = rgba(0.7 * a); ctx.lineWidth = 2 + 10 * a;
+        ctx.beginPath(); ctx.moveTo(L.trail[i - 1].x, L.trail[i - 1].y); ctx.lineTo(L.trail[i].x, L.trail[i].y); ctx.stroke();
+      }
+      if (L.x0 == null) return;
+      var flick = 0.8 + Math.random() * 0.2;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = rgba(0.35 * flick); ctx.lineWidth = 16;
+      ctx.beginPath(); ctx.moveTo(L.x0, L.y0); ctx.lineTo(L.x1, L.y1); ctx.stroke();
+      ctx.strokeStyle = rgba(0.8 * flick); ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.moveTo(L.x0, L.y0); ctx.lineTo(L.x1, L.y1); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(L.x0, L.y0); ctx.lineTo(L.x1, L.y1); ctx.stroke();
+      var g = ctx.createRadialGradient(L.x1, L.y1, 0, L.x1, L.y1, L.hit ? 34 : 16);
+      g.addColorStop(0, 'rgba(255,255,255,0.9)'); g.addColorStop(1, rgba(0));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(L.x1, L.y1, L.hit ? 34 : 16, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.beginPath(); ctx.arc(L.x0, L.y0, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.lineCap = 'butt';
     });
     ctx.restore();
   }
@@ -744,6 +1251,14 @@
         var ta = vis.find(function (t) { return t.label === 'A'; }), tb = vis.find(function (t) { return t.label === 'B'; });
         r.spdA.textContent = ta ? Math.round(ta.speed) : 0;
         r.spdB.textContent = tb ? Math.round(tb.speed) : 0;
+      } else if (p.id === 'powers') {
+        var fresh = now - S.lastPowerAt < 900;
+        POWER_LIST.forEach(function (q) {
+          r['n-' + q[0]].textContent = S.counts[q[0]];
+          r['pw:' + q[0]].classList.toggle('hot', fresh && S.lastPower === q[0]);
+        });
+        r.pwon.textContent = S.powers ? 'ON' : 'OFF';
+        r.voice.textContent = !S.voice.supported ? 'NOT SUPPORTED' : S.voice.on ? 'LISTENING' : 'OFF';
       } else if (p.id === 'doom') {
         var left = DOOMSDAY - Date.now();
         if (left > 0) {
@@ -761,14 +1276,20 @@
     el.hands.textContent = 'HANDS ' + vis.length;
     el.fps.textContent = S.fps + ' FPS';
     el.mode.textContent = S.mode === 'camera' ? 'CAMERA' : S.mode === 'demo' ? 'DEMO' : S.mode.toUpperCase();
+    if (el.power) { el.power.textContent = S.powers ? 'POWERS ON' : 'POWERS OFF'; el.power.classList.toggle('off', !S.powers); }
+    if (el.mic) el.mic.classList.toggle('hidden', !S.voice.on);
   }
 
   function render(now) {
     ctx.setTransform(S.dpr, 0, 0, S.dpr, 0, 0);
     ctx.clearRect(0, 0, S.W, S.H);
     drawGridAndFrame(now);
+    drawPortals(now);
     drawHolo(now);
+    drawDebris(now);
+    drawField(now);
     (S.visible || []).forEach(function (t) { drawHand(t, now); });
+    drawLasers(now);
     drawEffects();
     drawBoot(now);
     drawPanelCanvases(now);
@@ -829,11 +1350,12 @@
     resetPanels(); resetHolo();
     S.bootAt = performance.now();
     el.bootlog.innerHTML = '';
-    var msgs = ['INITIALIZING J.A.R.V.I.S.', mode === 'camera' ? 'HAND TRACKING ACTIVE' : 'DEMO MODE: MOUSE OR TOUCH', greeting().toUpperCase()];
+    var msgs = ['INITIALIZING JARVIS', mode === 'camera' ? 'HAND TRACKING ACTIVE' : 'DEMO MODE: MOUSE OR TOUCH', 'POWERS ONLINE', greeting().toUpperCase()];
     msgs.forEach(function (m, i) {
       setTimeout(function () { var dv = document.createElement('div'); dv.textContent = m; el.bootlog.appendChild(dv); }, 250 + i * 450);
     });
-    setTimeout(function () { el.bootlog.classList.add('hidden'); }, 3600);
+    setTimeout(function () { el.bootlog.classList.add('hidden'); }, 4000);
+    if (el.voiceOpt && el.voiceOpt.checked && !S.voice.on) startVoice();
     Snd.boot();
     setTimeout(function () { speak(greeting()); }, 500);
     if (!S.running) { S.running = true; S.lastT = 0; requestAnimationFrame(loop); }
@@ -911,6 +1433,15 @@
     ['touchstart', 'touchmove', 'touchend', 'touchcancel'].forEach(function (n) { window.addEventListener(n, touches, { passive: false }); });
   }
 
+  // Demo mode has no real hand to slam, push or snap, so these keys stand in for them.
+  function demoPower(k) {
+    if (!S.powers) { toast('POWERS OFFLINE: PRESS P'); return; }
+    var x = S.demo.active ? S.demo.x : S.W / 2, y = S.demo.active ? S.demo.y : S.H / 2;
+    if (k === 'g') groundSmash(x, y);
+    else if (k === 'e') energyBlast(x, y);
+    else if (k === 's') snapScatter(x, y);
+  }
+
   function bindKeys() {
     window.addEventListener('keydown', function (e) {
       if (document.activeElement === el.name) { if (e.key === 'Enter') startCamera(); return; }
@@ -922,7 +1453,11 @@
         else if (document.exitFullscreen) document.exitFullscreen();
       }
       else if (k === 't') { setTheme(S.theme + 1); Snd.swipe(); toast(THEMES[S.theme].name); }
-      else if (k === 'r') { resetPanels(); resetHolo(); toast('PANELS RESET'); }
+      else if (k === 'r') { resetPanels(); resetHolo(); S.portals = []; S.debris = []; S.lift = 0; toast('PANELS RESET'); }
+      else if (k === 'p') setPowers(!S.powers, true);
+      else if (k === 'v') { if (S.voice.on) stopVoice(); else startVoice(); }
+      else if (S.mode === 'demo' && (k === 'g' || k === 'e' || k === 's')) demoPower(k);
+      else if (k === 'l' && S.mode === 'demo') { S.demo.point = true; }
       else if (k === ' ' && S.mode === 'demo') { S.demo.fist = true; e.preventDefault(); }
       else if (k === 'shift' && S.mode === 'demo') { S.demo.two = true; }
     });
@@ -930,6 +1465,7 @@
       var k = e.key.toLowerCase();
       if (k === ' ') S.demo.fist = false;
       if (k === 'shift') S.demo.two = false;
+      if (k === 'l') S.demo.point = false;
     });
   }
 
@@ -952,7 +1488,8 @@
       inject: function (hands) { S.injected = hands; },
       start: function () { S.mode = 'test'; resetPanels(); resetHolo(); },
       panel: function (id) { return S.panels.find(function (p) { return p.id === id; }); },
-      THEMES: THEMES
+      THEMES: THEMES,
+      setPowers: setPowers, handleSpeech: handleSpeech, startVoice: startVoice, stopVoice: stopVoice, demoPower: demoPower
     };
   }
 })();
